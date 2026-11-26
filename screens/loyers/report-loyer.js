@@ -8,11 +8,12 @@ import {
   ActivityIndicator,
   RefreshControl,
   StatusBar,
-  Modal,
   TextInput,
   Pressable,
   Alert,
-  Platform
+  Platform,
+  KeyboardAvoidingView,
+  BackHandler
 } from "react-native";
 import { Ionicons } from '@expo/vector-icons';
 import DateTimePicker from '@react-native-community/datetimepicker';
@@ -20,6 +21,71 @@ import { GlobalContext } from "../../config/globaluser";
 
 const BLEU = '#275edd';
 const API = "https://sidneyespace.net/paiement/report-loyer.php";
+
+/* ------------------------------------------------------------------ */
+/*  Outils pour déterminer la période (mois/année) d'un loyer          */
+/* ------------------------------------------------------------------ */
+
+const MOIS_FR = [
+  'janvier', 'fevrier', 'mars', 'avril', 'mai', 'juin',
+  'juillet', 'aout', 'septembre', 'octobre', 'novembre', 'decembre'
+];
+
+const normalize = (s) =>
+  String(s || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace('.', '')
+    .trim();
+
+// Retourne un index unique par mois (annee * 12 + mois), ou null si illisible
+const getPeriodIndex = (l) => {
+  const annee = parseInt(l.annee, 10);
+  const m = normalize(l.mois);
+
+  let moisNum = -1;
+  if (/^\d{1,2}$/.test(m)) {
+    moisNum = parseInt(m, 10) - 1;
+  } else if (m.length >= 3) {
+    moisNum = MOIS_FR.findIndex((x) => x === m || x.startsWith(m));
+  }
+
+  if (!isNaN(annee) && moisNum >= 0 && moisNum <= 11) {
+    return annee * 12 + moisNum;
+  }
+
+  // Secours : lecture de la date d'échéance (AAAA-MM-JJ ou JJ/MM/AAAA)
+  const s = String(l.date_echeance || '');
+  let match = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) return parseInt(match[1], 10) * 12 + (parseInt(match[2], 10) - 1);
+  match = s.match(/^(\d{2})[\/-](\d{2})[\/-](\d{4})/);
+  if (match) return parseInt(match[3], 10) * 12 + (parseInt(match[2], 10) - 1);
+
+  return null;
+};
+
+// Un loyer est visible pour être reporté si :
+//   - son état est "En retard" ou "Partiel" (quel que soit le mois), OU
+//   - c'est le loyer du mois en cours (sauf s'il est déjà payé ou déjà reporté).
+// Les loyers des mois futurs (M+1 ... M+N) ne sont donc jamais affichés.
+const isReportable = (l) => {
+  const etat = normalize(l.etat);
+
+  if (etat.includes('retard') || etat.includes('partiel')) return true;
+
+  // Un loyer déjà payé ou déjà reporté ne peut pas être reporté à nouveau
+  if (/^(paye|regle|solde|report)/.test(etat)) return false;
+
+  const idx = getPeriodIndex(l);
+  if (idx === null) return false;
+
+  const now = new Date();
+  const currentIdx = now.getFullYear() * 12 + now.getMonth();
+  return idx === currentIdx;
+};
+
+/* ------------------------------------------------------------------ */
 
 export default function ReportLoyer({ navigation }) {
 
@@ -59,6 +125,16 @@ export default function ReportLoyer({ navigation }) {
   useEffect(() => { fetchData(); }, []);
   const onRefresh = useCallback(() => { setRefreshing(true); fetchData(); }, []);
 
+  // Le bouton retour Android ferme d'abord la fenêtre de report
+  useEffect(() => {
+    if (!showModal) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setShowModal(false);
+      return true;
+    });
+    return () => sub.remove();
+  }, [showModal]);
+
   const isAlreadyReported = (numero) =>
     reports.some(r => String(r.loyer) === String(numero) && r.etat_report === 'En attente');
 
@@ -97,10 +173,8 @@ export default function ReportLoyer({ navigation }) {
     }
   };
 
-  const loyersEnAttente = loyers.filter(l => {
-    const e = (l.etat || '').toLowerCase();
-    return e.includes('retard') || e.includes('partiel') || e.includes('attente');
-  });
+  // Loyers visibles pour être reportés : En retard, Partiel, ou loyer du mois en cours
+  const loyersEnAttente = loyers.filter(isReportable);
 
   const loyersReportes = loyers.filter(l =>
     (l.etat || '').toLowerCase() === 'reporter' || (l.etat || '').toLowerCase() === 'reporté'
@@ -153,8 +227,8 @@ export default function ReportLoyer({ navigation }) {
         contentContainerStyle={{ padding: 14, paddingBottom: 110 }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[BLEU]} />}
       >
-        {activeTab === 'attente'? (
-          loyersEnAttente.length === 0? (
+        {activeTab === 'attente' ? (
+          loyersEnAttente.length === 0 ? (
             <View style={styles.empty}>
               <Ionicons name="checkmark-circle" size={50} color="#22C55E" />
               <Text style={styles.emptyText}>Aucun loyer à reporter</Text>
@@ -172,8 +246,8 @@ export default function ReportLoyer({ navigation }) {
                     <Text style={[
                       styles.etat,
                       {
-                        backgroundColor: l.etat.toLowerCase().includes('retard')? '#FEF2F2' : '#F1F5F9',
-                        color: l.etat.toLowerCase().includes('retard')? '#EF4444' : '#64748B'
+                        backgroundColor: l.etat.toLowerCase().includes('retard') ? '#FEF2F2' : '#F1F5F9',
+                        color: l.etat.toLowerCase().includes('retard') ? '#EF4444' : '#64748B'
                       }
                     ]}>
                       {l.etat}
@@ -191,7 +265,7 @@ export default function ReportLoyer({ navigation }) {
                     <Text style={styles.label}>Reste</Text>
                     <Text style={[styles.val, { color: '#EF4444' }]}>{parseInt(l.reste || 0).toLocaleString()} FCFA</Text>
                   </View>
-                  {reported? (
+                  {reported ? (
                     <View style={styles.badgeAttente}>
                       <Ionicons name="time-outline" size={14} color="#D97706" />
                       <Text style={styles.badgeText}>Demande en attente</Text>
@@ -207,7 +281,7 @@ export default function ReportLoyer({ navigation }) {
             })
           )
         ) : (
-          loyersReportes.length === 0 && reportsValides.length === 0? (
+          loyersReportes.length === 0 && reportsValides.length === 0 ? (
             <View style={styles.empty}>
               <Ionicons name="calendar-outline" size={50} color="#94A3B8" />
               <Text style={styles.emptyText}>Aucun loyer reporté</Text>
@@ -237,7 +311,7 @@ export default function ReportLoyer({ navigation }) {
                   </View>
                 </View>
               ))}
-              {reports.filter(r => ['Reporter', 'Reporté', 'Approuvé'].includes(r.etat_report)).map((r, i) => (
+              {reportsValides.map((r, i) => (
                 <View key={'r-' + i} style={styles.card}>
                   <View style={styles.cardHead}>
                     <View>
@@ -258,57 +332,77 @@ export default function ReportLoyer({ navigation }) {
         )}
       </ScrollView>
 
-      <Modal visible={showModal} transparent animationType="slide" onRequestClose={() => setShowModal(false)}>
-        <View style={styles.overlay}>
+      {/*
+        CORRECTION CLAVIER :
+        la fenêtre de report n'est plus un <Modal> (qui est une fenêtre séparée où le clavier
+        recouvre le champ sur Android). C'est maintenant une couche dans l'écran, entourée d'un
+        KeyboardAvoidingView : le formulaire remonte automatiquement au-dessus du clavier.
+      */}
+      {showModal && (
+        <KeyboardAvoidingView
+          style={styles.overlay}
+          behavior="padding"
+        >
           <Pressable style={styles.backdrop} onPress={() => setShowModal(false)} />
+
           <View style={styles.modal}>
-            <View style={styles.handle} />
-            <Text style={styles.modalTitle}>Motif du report</Text>
-            <Text style={styles.modalSub}>{selected?.mois} {selected?.annee} • {selected?.numero}</Text>
+            <ScrollView
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+              bounces={false}
+            >
+              <View style={styles.handle} />
+              <Text style={styles.modalTitle}>Motif du report</Text>
+              <Text style={styles.modalSub}>{selected?.mois} {selected?.annee} • {selected?.numero}</Text>
 
-            <Text style={styles.inputLabel}>Date de report souhaitée</Text>
-            <TouchableOpacity style={styles.dateInput} onPress={() => setShowDatePicker(true)}>
-              <Ionicons name="calendar" size={18} color={BLEU} />
-              <Text style={styles.dateText}>{dateReport.toLocaleDateString('fr-FR')}</Text>
-              <Ionicons name="chevron-down" size={16} color="#94A3B8" />
-            </TouchableOpacity>
+              <Text style={styles.inputLabel}>Date de report souhaitée</Text>
+              <TouchableOpacity style={styles.dateInput} onPress={() => setShowDatePicker(true)}>
+                <Ionicons name="calendar" size={18} color={BLEU} />
+                <Text style={styles.dateText}>{dateReport.toLocaleDateString('fr-FR')}</Text>
+                <Ionicons name="chevron-down" size={16} color="#94A3B8" />
+              </TouchableOpacity>
 
-            {showDatePicker && (
-              <DateTimePicker
-                value={dateReport}
-                mode="date"
-                minimumDate={new Date()}
-                display={Platform.OS === 'ios'? 'spinner' : 'default'}
-                onChange={(e, d) => {
-                  setShowDatePicker(Platform.OS === 'ios');
-                  if (d) setDateReport(d);
-                }}
-              />
-            )}
-
-            <Text style={styles.inputLabel}>Motif (obligatoire)</Text>
-            <TextInput
-              value={motif}
-              onChangeText={setMotif}
-              multiline
-              placeholder="Ex: Difficultés passagères..."
-              placeholderTextColor="#94A3B8"
-              style={styles.textarea}
-            />
-
-            <TouchableOpacity style={[styles.btnValider, sending && { opacity: 0.6 }]} onPress={sendReport} disabled={sending}>
-              {sending? <ActivityIndicator color="white" /> : (
-                <>
-                  <Ionicons name="send" size={16} color="white" />
-                  <Text style={styles.btnValiderText}>Envoyer la demande</Text>
-                </>
+              {showDatePicker && (
+                <DateTimePicker
+                  value={dateReport}
+                  mode="date"
+                  minimumDate={new Date()}
+                  display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+                  onChange={(e, d) => {
+                    setShowDatePicker(Platform.OS === 'ios');
+                    if (d) setDateReport(d);
+                  }}
+                />
               )}
-            </TouchableOpacity>
 
-            <Text style={styles.info}>État par défaut : En attente</Text>
+              <Text style={styles.inputLabel}>Motif (obligatoire)</Text>
+              <TextInput
+                value={motif}
+                onChangeText={setMotif}
+                multiline
+                placeholder="Ex: Difficultés passagères..."
+                placeholderTextColor="#94A3B8"
+                style={styles.textarea}
+              />
+
+              <TouchableOpacity
+                style={[styles.btnValider, sending && { opacity: 0.6 }]}
+                onPress={sendReport}
+                disabled={sending}
+              >
+                {sending ? <ActivityIndicator color="white" /> : (
+                  <>
+                    <Ionicons name="send" size={16} color="white" />
+                    <Text style={styles.btnValiderText}>Envoyer la demande</Text>
+                  </>
+                )}
+              </TouchableOpacity>
+
+              <Text style={styles.info}>État par défaut : En attente</Text>
+            </ScrollView>
           </View>
-        </View>
-      </Modal>
+        </KeyboardAvoidingView>
+      )}
 
     </View>
   );
@@ -513,14 +607,15 @@ const styles = StyleSheet.create({
     fontSize: 11,
   },
 
+  // Couche qui recouvre tout l'écran (remplace le <Modal>)
   overlay: {
-    flex: 1,
+    ...StyleSheet.absoluteFillObject,
     justifyContent: 'flex-end',
     backgroundColor: 'rgba(0,0,0,0.4)',
   },
 
   backdrop: {
-   ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFillObject,
   },
 
   modal: {
@@ -529,6 +624,7 @@ const styles = StyleSheet.create({
     borderTopRightRadius: 20,
     padding: 16,
     paddingBottom: 30,
+    maxHeight: '90%',
   },
 
   handle: {

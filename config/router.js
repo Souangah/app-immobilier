@@ -19,6 +19,7 @@ import MesReclamations from '../screens/reclamations/mes-reclamation';
 import FAQReglement from '../screens/documents/FAQReglement';
 import SplashScreen from '../screens/menu/SplashScreen';
 import NotificationScreen from '../service/liste-notification';
+import MonLogement from '../screens/menu/mon-logement';
 
 const Stack = createNativeStackNavigator();
 
@@ -149,6 +150,7 @@ export default function Router() {
         <Stack.Screen name="FAQReglement" component={FAQReglement} options={{ headerShown: false }} />
         <Stack.Screen name="SplashScreen" component={SplashScreen} options={{ headerShown: false }} />
         <Stack.Screen name="NotificationScreen" component={NotificationScreen} options={{ headerShown: false }} />
+        <Stack.Screen name="MonLogement" component={MonLogement} options={{ headerShown: false }} />
       </Stack.Navigator>
     </NavigationContainer>
   );
