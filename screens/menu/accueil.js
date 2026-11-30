@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useState, useCallback } from "react";
+import React, { useContext, useEffect, useState, useCallback, useMemo } from "react";
 import {
   View,
   Text,
@@ -23,10 +23,19 @@ import { useNotifications } from "../../service/notifications";
 
 const { width, height } = Dimensions.get('window');
 const BLEU = '#275edd';
+const ROUGE = '#DC2626';
+const ROUGE_CLAIR = '#FEF2F2';
 
 const fcfa = (n) => {
   const num = parseFloat(n) || 0;
   return num.toLocaleString('fr-FR');
+};
+
+const toNum = (v) => parseFloat(String(v ?? '0').replace(/[^\d.-]/g, '')) || 0;
+
+const capitaliser = (s) => {
+  const t = String(s || '');
+  return t.charAt(0).toUpperCase() + t.slice(1);
 };
 
 const getIdLoyer = (l) => {
@@ -38,6 +47,20 @@ const getIdLoyer = (l) => {
 const getContratDuLoyer = (l) => {
   if (!l) return '';
   return String(l.numero_contrat || l.contrat || l.numeroContrat || l.local || l.numero_local || l.local_code || '');
+};
+
+// Clés qui identifient un logement (contrat, local...)
+const clesLogement = (logement) => {
+  if (!logement) return [];
+  return [
+    logement.numero,
+    logement.numero_contrat,
+    logement.contrat,
+    logement.local_code,
+    logement.local,
+    logement.intitule_local,
+    logement.code,
+  ].filter(Boolean).map((v) => String(v));
 };
 
 // Date fiable pour le tri : date_echeance, sinon annee + mois
@@ -64,6 +87,31 @@ const estPaye = (l) => {
   const montant = parseFloat(l.montant ?? 0);
   if (montant > 0 && reste <= 0) return true;
   return false;
+};
+
+// Reste réel du loyer : reste si > 0, sinon montant - avance
+const resteLoyer = (l) => {
+  if (!l) return 0;
+  const reste = toNum(l.reste);
+  if (reste > 0) return reste;
+  const calcul = toNum(l.montant) - toNum(l.avance);
+  return calcul > 0 ? calcul : 0;
+};
+
+const estPenaliteEnAttente = (p) => {
+  const e = String(p?.etat || '').toLowerCase().trim();
+  return e === '' || e === 'en attente' || e === 'attente' || e === 'en cours';
+};
+
+// Loyers d'un logement précis (par contrat / local)
+const loyersDuLogement = (tousLoyers, logement) => {
+  if (!tousLoyers) return [];
+  if (!logement) return [...tousLoyers];
+  const filtres = clesLogement(logement);
+  const filtresLoyers = tousLoyers.filter((l) => filtres.includes(getContratDuLoyer(l)));
+  // Si l'API ne renvoie pas le contrat dans les loyers, on garde tout
+  // pour ne pas afficher un écran vide
+  return filtresLoyers.length > 0 ? filtresLoyers : [...tousLoyers];
 };
 
 const BIENS_SLIDER = [
@@ -106,37 +154,15 @@ export default function Accueil({ navigation }) {
   const choisirLoyerPourLogement = useCallback((tousLoyers, logement) => {
     if (!tousLoyers || tousLoyers.length === 0) return null;
 
-    let loyersLogement = [...tousLoyers];
-
-    // Si le logement est connu, on ne garde que ses loyers
-    if (logement) {
-      const filtres = [
-        String(logement.numero || ''),
-        String(logement.numero_contrat || ''),
-        String(logement.local_code || ''),
-        String(logement.local || ''),
-      ].filter(Boolean);
-
-      const filtresLoyers = tousLoyers.filter((l) => {
-        const c = getContratDuLoyer(l);
-        return filtres.some((f) => c === f);
-      });
-
-      // Si l'API ne renvoie pas le contrat dans les loyers, on garde tout
-      // pour ne pas afficher un écran vide
-      if (filtresLoyers.length > 0) loyersLogement = filtresLoyers;
-    }
-
-    // 1. ORDRE CHRONOLOGIQUE : du plus ancien au plus récent
-    loyersLogement.sort(triCroissant);
+    // 1. Loyers du logement, du plus ancien au plus récent
+    const loyersLogement = loyersDuLogement(tousLoyers, logement).sort(triCroissant);
 
     // 2. On ne garde que les impayés : En attente, En retard, partiel
-    // Payer est exclu, quel que soit l'ordre
     const impayes = loyersLogement.filter(l => !estPaye(l));
 
     // 3. Le loyer à payer = le 1er impayé dans l'ordre des dates
-    // Pas de priorité par état, sinon l'ordre chronologique est cassé
-    let actuel = impayes[0] || loyersLogement[0] || null;
+    // S'il n'y en a aucun, le locataire est à jour : pas de loyer à payer
+    const actuel = impayes[0] || null;
 
     if (actuel) actuel.numero = getIdLoyer(actuel);
     return actuel;
@@ -159,12 +185,13 @@ export default function Accueil({ navigation }) {
     return [];
   };
 
-  const fetchBien = async () => {
-    // Gardé pour compatibilité, mais le bien vient maintenant de mon-logement.php
+  const fetchBien = async (liste = []) => {
+    // Utilisé seulement si mon-logement.php n'a renvoyé aucun logement
+    if (liste.length > 0) return;
     try {
       const res = await fetch(`https://sidneyespace.net/paiement/info-bien.php?matricule=${user?.matricule}`);
       const json = await res.json();
-      if (json.success && logements.length === 0) {
+      if (json.success) {
         setBien(json.bien);
       }
     } catch (e) {}
@@ -180,6 +207,7 @@ export default function Accueil({ navigation }) {
           .map(l => ({ ...l, numero: getIdLoyer(l), reste: l.reste ?? l.montant_du ?? l.montant ?? 0, montant: l.montant ?? 0 }))
           .sort(triCroissant);
 
+        // Les charges et les pénalités sont conservées dans data
         setData({ ...json, loyers: loyersNorm });
 
         // Loyer du logement sélectionné, pas le 1er de la liste globale
@@ -204,7 +232,7 @@ export default function Accueil({ navigation }) {
 
   const chargerTout = async () => {
     const liste = await fetchLogements();
-    await fetchBien();
+    await fetchBien(liste);
     await fetchData(liste);
     await fetchSolde();
     return liste;
@@ -234,28 +262,127 @@ export default function Accueil({ navigation }) {
     setIndexLogement(index);
   };
 
+  // --- PÉNALITÉS ET CHARGES DU LOCATAIRE (pour le logement affiché) ---
+  const penalites = data?.penalites || [];
+  const charges = data?.charges || [];
+
+  // Pénalité d'un loyer :
+  // Priorité 1 : ligne En attente déjà enregistrée en base
+  // Priorité 2 : 10% du reste si En retard ou Partiel dépassé
+  const penalitePour = useCallback((loyer) => {
+    if (!loyer) return 0;
+
+    const enBase = penalites.find((p) => String(p.loyer) === String(loyer.numero) && estPenaliteEnAttente(p));
+    if (enBase) return toNum(enBase.montant);
+
+    if (estPaye(loyer)) return 0;
+
+    const e = String(loyer.loyer_etat || loyer.etat || '').toLowerCase();
+    const aujourdHui = new Date();
+    aujourdHui.setHours(0, 0, 0, 0);
+    const echeance = new Date(loyer.date_echeance);
+    const partielEnRetard = e.includes('partiel') && !isNaN(echeance.getTime()) && echeance < aujourdHui;
+
+    if (e.includes('retard') || partielEnRetard) {
+      const reste = resteLoyer(loyer);
+      if (reste <= 0) return 0;
+      return Math.round(reste * 0.10);
+    }
+    return 0;
+  }, [penalites]);
+
+  // Charges fixes du logement affiché
+  const chargesLogement = useMemo(() => {
+    if (!logementActif) return charges;
+    const cles = clesLogement(logementActif);
+    const mandatLogement = logementActif.mandat || logementActif.mandat_numero || logementActif.numero_mandat;
+    return charges.filter((c) => {
+      if (c.contrat && cles.includes(String(c.contrat))) return true;
+      if (!c.contrat && mandatLogement && String(c.mandat) === String(mandatLogement)) return true;
+      return false;
+    });
+  }, [charges, logementActif]);
+
+  const totalCharges = useMemo(
+    () => chargesLogement.reduce((s, c) => s + toNum(c.montant), 0),
+    [chargesLogement]
+  );
+
+  // Calculs du paiement (identiques à l'écran Loyer)
+  const resteSelection = loyerActuel ? resteLoyer(loyerActuel) : 0;
+  const penaliteAPayer = loyerActuel ? penalitePour(loyerActuel) : 0;
+  // Pénalité + charges toujours obligatoires, même en paiement partiel
+  const totalObligatoire = penaliteAPayer + totalCharges;
+  const totalModal = resteSelection + penaliteAPayer + totalCharges;
+  const montantSaisi = toNum(montant.replace(/\D/g, ""));
+  const montantLoyerCalcule = Math.max(0, montantSaisi - totalObligatoire);
+
   const handlePayer = () => {
     if (!loyerActuel) return;
-    setMontant((loyerActuel.reste || loyerActuel.montant || 0).toString());
+    // Par défaut : total complet (loyer + pénalité + charges)
+    setMontant(String(totalModal));
     setShowPayModal(true);
   };
 
   const handleValiderPaiement = async () => {
     const montantClean = montant.replace(/\D/g, "");
-    if (!montantClean || parseInt(montantClean) < 5) return Alert.alert("Erreur", "Montant minimum 5 FCFA");
-    if (parseFloat(montantClean) > solde) return Alert.alert("Solde insuffisant", `Solde: ${fcfa(solde)} FCFA`);
+    const montantNum = parseInt(montantClean || "0", 10);
+
+    if (!montantClean || montantNum < 5) {
+      return Alert.alert("Erreur", "Montant minimum 5 FCFA");
+    }
+
+    // Règle obligatoire : montant >= pénalité + charges, même en partiel
+    if (montantNum < totalObligatoire) {
+      return Alert.alert(
+        "Montant insuffisant",
+        `Vous devez payer obligatoirement toute la pénalité + toutes les charges.\n\nPénalité : ${fcfa(penaliteAPayer)} FCFA\nCharges : ${fcfa(totalCharges)} FCFA\n\nMinimum à payer : ${fcfa(totalObligatoire)} FCFA.`
+      );
+    }
+
+    if (montantNum > totalModal) {
+      return Alert.alert(
+        "Montant trop élevé",
+        `Le total maximum à payer est de ${fcfa(totalModal)} FCFA (loyer ${fcfa(resteSelection)} + pénalité ${fcfa(penaliteAPayer)} + charges ${fcfa(totalCharges)}).`
+      );
+    }
+
+    if (montantNum > solde) {
+      return Alert.alert("Solde insuffisant", `Votre solde est de ${fcfa(solde)} FCFA. Veuillez recharger.`, [
+        { text: "Recharger", onPress: () => { setShowPayModal(false); navigation.navigate('Recharge'); } },
+        { text: "OK", style: "cancel" }
+      ]);
+    }
+
     setPaying(true);
     try {
       const res = await fetch(`https://sidneyespace.net/paiement/paiement.php`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ matricule: user?.matricule, id_loyer: getIdLoyer(loyerActuel), montant: montantClean })
+        body: JSON.stringify({
+          matricule: user?.matricule,
+          id_loyer: getIdLoyer(loyerActuel),
+          montant: montantClean,
+          // Répartition exacte du paiement (le serveur la recalcule aussi)
+          montant_loyer: montantLoyerCalcule,
+          montant_penalite: penaliteAPayer,
+          montant_charges: totalCharges,
+          payer_penalite: penaliteAPayer > 0,
+          payer_charges: totalCharges > 0,
+          charge_ids: chargesLogement.map((c) => c.id)
+        })
       });
       const json = await res.json();
       if (json.success) {
-        Alert.alert("Succès", `Paiement ${fcfa(montantClean)} FCFA effectué.`);
-        setShowPayModal(false); fetchData(logements); fetchSolde();
-      } else Alert.alert("Erreur", json.message);
+        Alert.alert(
+          "Succès",
+          `Paiement de ${fcfa(montantNum)} FCFA effectué.\nPénalité payée : ${fcfa(penaliteAPayer)} FCFA\nCharges payées : ${fcfa(totalCharges)} FCFA\nLoyer payé : ${fcfa(montantLoyerCalcule)} FCFA`
+        );
+        setShowPayModal(false);
+        setMontant("");
+        fetchData(logements);
+        fetchSolde();
+      } else Alert.alert("Erreur", json.message || "Paiement échoué");
     } catch (e) { Alert.alert("Erreur", e.message); } finally { setPaying(false); }
   };
 
@@ -270,9 +397,11 @@ export default function Accueil({ navigation }) {
     );
   }
 
-  const prochainMontant = loyerActuel?.reste || loyerActuel?.montant || 0;
-  const echeance = loyerActuel?.date_echeance ? new Date(loyerActuel.date_echeance).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric' }) : '05 Oct. 2026';
-  const periode = loyerActuel ? `${loyerActuel.mois || 'Octobre'} ${loyerActuel.annee || '2026'}` : 'Octobre 2026';
+  const prochainMontant = loyerActuel ? resteLoyer(loyerActuel) : 0;
+  const echeance = loyerActuel?.date_echeance
+    ? new Date(loyerActuel.date_echeance).toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', year: 'numeric' })
+    : '—';
+  const periode = loyerActuel ? `${capitaliser(loyerActuel.mois)} ${loyerActuel.annee || ''}`.trim() : '—';
 
   return (
     <View style={styles.container}>
@@ -356,10 +485,12 @@ export default function Accueil({ navigation }) {
             <View style={[styles.rowCenter, { marginTop: 14 }]}>
               <Text style={styles.soldeAmount}>
                 {fcfa(solde)}
-                <Text style={styles.soldeCurrency}>FCFA</Text>
+                <Text style={styles.soldeCurrency}> FCFA</Text>
               </Text>
             </View>
-            <Text style={styles.soldeSub}>Loyer {periode}</Text>
+            <Text style={styles.soldeSub}>
+              {loyerActuel ? `Loyer ${periode}` : 'Loyers à jour'}
+            </Text>
             <TouchableOpacity
               style={styles.rechargeBtn}
               onPress={() => navigation.navigate('Recharge')}
@@ -383,40 +514,94 @@ export default function Accueil({ navigation }) {
               />
               <Text style={styles.loyerLabel}>Prochain loyer</Text>
             </View>
-            <View style={styles.periodeBadge}>
-              <Ionicons
-                name="time-outline"
-                size={12}
-                color={BLEU}
-              />
-              <Text style={styles.periodeText}>{periode}</Text>
-            </View>
-            <Text style={styles.loyerAmount}>
-              {fcfa(prochainMontant)}
-              <Text style={styles.loyerCurrency}>FCFA</Text>
-            </Text>
-            <Text style={styles.loyerEcheance}>Échéance : {echeance}</Text>
-            <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
-              <TouchableOpacity
-                style={styles.voirLoyerBtnSmall}
-                onPress={() => navigation.navigate('Loyers')}
-              >
-                <Text style={styles.voirLoyerText}>Détails</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.payerBtn}
-                onPress={handlePayer}
-              >
+
+            {loyerActuel ? (
+              <>
+                <View style={styles.periodeBadge}>
+                  <Ionicons
+                    name="time-outline"
+                    size={12}
+                    color={BLEU}
+                  />
+                  <Text style={styles.periodeText}>{periode}</Text>
+                </View>
+                <Text style={styles.loyerAmount}>
+                  {fcfa(prochainMontant)}
+                  <Text style={styles.loyerCurrency}> FCFA</Text>
+                </Text>
+                <Text style={styles.loyerEcheance}>Échéance : {echeance}</Text>
+
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
+                  <TouchableOpacity
+                    style={styles.voirLoyerBtnSmall}
+                    onPress={() => navigation.navigate('Loyers')}
+                  >
+                    <Text style={styles.voirLoyerText}>Détails</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.payerBtn}
+                    onPress={handlePayer}
+                  >
+                    <Ionicons
+                      name="card"
+                      size={14}
+                      color="white"
+                    />
+                    <Text style={styles.payerText}>Payer</Text>
+                  </TouchableOpacity>
+                </View>
+              </>
+            ) : (
+              <View style={styles.aJourBox}>
                 <Ionicons
-                  name="card"
-                  size={14}
-                  color="white"
+                  name="checkmark-circle"
+                  size={30}
+                  color="#22C55E"
                 />
-                <Text style={styles.payerText}>Payer</Text>
-              </TouchableOpacity>
-            </View>
+                <Text style={styles.aJourTitle}>Vous êtes à jour</Text>
+                <Text style={styles.aJourSub}>Aucun loyer en attente de paiement.</Text>
+                <TouchableOpacity
+                  style={[styles.voirLoyerBtnSmall, { flex: 0, alignSelf: 'stretch', marginTop: 10 }]}
+                  onPress={() => navigation.navigate('Loyers')}
+                >
+                  <Text style={styles.voirLoyerText}>Voir mes loyers</Text>
+                </TouchableOpacity>
+              </View>
+            )}
           </View>
         </View>
+
+        {/* Pénalité et charges : sous les cartes, pour garder les deux cartes de même hauteur */}
+        {loyerActuel && (penaliteAPayer > 0 || totalCharges > 0) && (
+          <View style={styles.extrasRow}>
+            {penaliteAPayer > 0 && (
+              <View style={styles.extraPenalite}>
+                <Ionicons
+                  name="alert-circle"
+                  size={16}
+                  color={ROUGE}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.extraLabel}>Pénalité</Text>
+                  <Text style={[styles.extraValeur, { color: ROUGE }]}>{fcfa(penaliteAPayer)} FCFA</Text>
+                </View>
+              </View>
+            )}
+            {totalCharges > 0 && (
+              <View style={styles.extraCharges}>
+                <Ionicons
+                  name="receipt"
+                  size={16}
+                  color={BLEU}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.extraLabel}>Charges fixes</Text>
+                  <Text style={[styles.extraValeur, { color: BLEU }]}>{fcfa(totalCharges)} FCFA</Text>
+                </View>
+              </View>
+            )}
+          </View>
+        )}
 
         <View style={styles.section}>
           <View style={styles.sectionHeader}>
@@ -590,6 +775,7 @@ export default function Accueil({ navigation }) {
         </View>
       </Modal>
 
+      {/* MODAL PAIEMENT : loyer + pénalité + charges */}
       <Modal
         visible={showPayModal}
         transparent
@@ -616,13 +802,75 @@ export default function Accueil({ navigation }) {
                 />
               </TouchableOpacity>
             </View>
+
             {loyerActuel && (
-              <>
+              <ScrollView
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+              >
                 <View style={styles.modalInfo}>
                   <Text style={styles.modalMois}>{bien?.intitule_local} - {periode}</Text>
-                  <Text style={styles.modalReste}>Reste: {fcfa(loyerActuel.reste || 0)} FCFA</Text>
-                  <Text style={styles.modalSolde}>Solde: {fcfa(solde)} FCFA</Text>
+                  <Text style={styles.modalReste}>Reste loyer : {fcfa(resteSelection)} FCFA</Text>
+                  <Text style={styles.modalSolde}>Solde disponible : {fcfa(solde)} FCFA</Text>
                 </View>
+
+                {/* PÉNALITÉ : toujours payée si elle existe */}
+                {penaliteAPayer > 0 && (
+                  <View style={styles.checkRowLocked}>
+                    <Ionicons
+                      name="checkbox"
+                      size={22}
+                      color={ROUGE}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.checkTitre}>Pénalité 10% du reste</Text>
+                      <Text style={styles.checkSous}>
+                        Loyer {loyerActuel.loyer_etat || loyerActuel.etat} — échéance {echeance}
+                      </Text>
+                      <Text style={styles.checkObligatoire}>
+                        🔒 Obligatoire — impossible de décocher
+                      </Text>
+                    </View>
+                    <Text style={styles.checkMontant}>{fcfa(penaliteAPayer)} FCFA</Text>
+                  </View>
+                )}
+
+                {/* CHARGES : toujours payées */}
+                {chargesLogement.length > 0 && (
+                  <View style={styles.checkGroupe}>
+                    <Text style={styles.checkGroupeTitre}>
+                      Charges fixes — obligatoires
+                    </Text>
+                    {chargesLogement.map((c) => (
+                      <View
+                        key={String(c.id)}
+                        style={styles.checkRowLocked}
+                      >
+                        <Ionicons
+                          name="checkbox"
+                          size={22}
+                          color={BLEU}
+                        />
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.checkTitre}>{c.titre || 'Charge'}</Text>
+                          {c.description ? (
+                            <Text
+                              style={styles.checkSous}
+                              numberOfLines={1}
+                            >
+                              {c.description}
+                            </Text>
+                          ) : null}
+                          <Text style={styles.checkObligatoire}>
+                            🔒 Obligatoire — impossible de décocher
+                          </Text>
+                        </View>
+                        <Text style={styles.checkMontant}>{fcfa(c.montant)} FCFA</Text>
+                      </View>
+                    ))}
+                  </View>
+                )}
+
                 <Text style={styles.labelInput}>Montant à payer</Text>
                 <View style={styles.inputBox}>
                   <TextInput
@@ -631,9 +879,51 @@ export default function Accueil({ navigation }) {
                     keyboardType="numeric"
                     style={styles.input}
                     placeholder="Ex: 50000"
+                    placeholderTextColor="#94A3B8"
                   />
                   <Text style={styles.devise}>FCFA</Text>
                 </View>
+
+                {/* Rappel du minimum obligatoire */}
+                {totalObligatoire > 0 && (
+                  <View style={styles.minBox}>
+                    <Ionicons
+                      name="lock-closed"
+                      size={14}
+                      color="#991B1B"
+                    />
+                    <Text style={styles.minText}>
+                      Minimum obligatoire : {fcfa(totalObligatoire)} FCFA (pénalité + charges). Vous pouvez payer une partie du loyer, mais pas moins que ce minimum.
+                    </Text>
+                  </View>
+                )}
+
+                {/* Répartition du montant saisi */}
+                <View style={styles.recapBox}>
+                  <View style={styles.recapRow}>
+                    <Text style={styles.recapLabel}>Loyer</Text>
+                    <Text style={styles.recapValue}>{fcfa(montantLoyerCalcule)} FCFA</Text>
+                  </View>
+                  {penaliteAPayer > 0 && (
+                    <View style={styles.recapRow}>
+                      <Text style={styles.recapLabel}>Pénalité</Text>
+                      <Text style={styles.recapValue}>{fcfa(penaliteAPayer)} FCFA</Text>
+                    </View>
+                  )}
+                  {totalCharges > 0 && (
+                    <View style={styles.recapRow}>
+                      <Text style={styles.recapLabel}>Charges</Text>
+                      <Text style={styles.recapValue}>{fcfa(totalCharges)} FCFA</Text>
+                    </View>
+                  )}
+                  <View style={styles.recapSep} />
+                  <View style={styles.recapRow}>
+                    <Text style={styles.recapTotalLabel}>Vous payez</Text>
+                    <Text style={styles.recapTotalValue}>{fcfa(montantSaisi)} FCFA</Text>
+                  </View>
+                  <Text style={styles.recapNote}>Total complet : {fcfa(totalModal)} FCFA</Text>
+                </View>
+
                 <TouchableOpacity
                   style={[styles.btnValider, paying && { opacity: 0.6 }]}
                   onPress={handleValiderPaiement}
@@ -641,7 +931,20 @@ export default function Accueil({ navigation }) {
                 >
                   {paying ? <ActivityIndicator color="white" /> : <Text style={styles.btnValiderText}>Valider le paiement</Text>}
                 </TouchableOpacity>
-              </>
+
+                {montantSaisi > solde && (
+                  <View style={styles.alertSolde}>
+                    <Ionicons
+                      name="warning"
+                      size={14}
+                      color={ROUGE}
+                    />
+                    <Text style={styles.alertText}>
+                      Solde insuffisant, rechargez votre compte
+                    </Text>
+                  </View>
+                )}
+              </ScrollView>
             )}
           </View>
         </View>
@@ -836,6 +1139,62 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     color: '#334155',
     marginTop: 6,
+  },
+  extrasRow: {
+    flexDirection: 'row',
+    gap: 10,
+    paddingHorizontal: 16,
+    marginTop: 10,
+  },
+  extraPenalite: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: ROUGE_CLAIR,
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  extraCharges: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  extraLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#64748B',
+  },
+  extraValeur: {
+    fontSize: 12.5,
+    fontWeight: '900',
+    marginTop: 1,
+  },
+  aJourBox: {
+    alignItems: 'center',
+    marginTop: 10,
+    gap: 3,
+  },
+  aJourTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#166534',
+    marginTop: 4,
+  },
+  aJourSub: {
+    fontSize: 11,
+    color: '#16A34A',
+    textAlign: 'center',
   },
   voirLoyerBtnSmall: {
     flex: 1,
@@ -1067,6 +1426,7 @@ const styles = StyleSheet.create({
     borderTopRightRadius: 24,
     padding: 20,
     paddingBottom: 30,
+    maxHeight: '90%',
   },
   handle: {
     width: 40,
@@ -1117,6 +1477,48 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     marginTop: 2,
   },
+  checkRowLocked: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginTop: 10,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  checkGroupe: {
+    marginTop: 14,
+  },
+  checkGroupeTitre: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#334155',
+    marginBottom: 2,
+  },
+  checkTitre: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0F172A',
+  },
+  checkSous: {
+    fontSize: 11,
+    color: '#64748B',
+    marginTop: 1,
+  },
+  checkObligatoire: {
+    fontSize: 10.5,
+    color: '#991B1B',
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  checkMontant: {
+    fontSize: 12.5,
+    fontWeight: '900',
+    color: '#0F172A',
+  },
   labelInput: {
     fontSize: 12,
     fontWeight: '700',
@@ -1145,6 +1547,67 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: '#94A3B8',
   },
+  minBox: {
+    flexDirection: 'row',
+    gap: 6,
+    backgroundColor: ROUGE_CLAIR,
+    padding: 10,
+    borderRadius: 10,
+    marginTop: 12,
+    alignItems: 'flex-start',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+  },
+  minText: {
+    fontSize: 11,
+    color: '#991B1B',
+    fontWeight: '600',
+    flex: 1,
+    lineHeight: 15,
+  },
+  recapBox: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    padding: 12,
+    marginTop: 12,
+    gap: 6,
+  },
+  recapRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  recapLabel: {
+    fontSize: 12,
+    color: '#64748B',
+    fontWeight: '600',
+  },
+  recapValue: {
+    fontSize: 12,
+    color: '#0F172A',
+    fontWeight: '800',
+  },
+  recapSep: {
+    height: 1,
+    backgroundColor: '#E2E8F0',
+    marginVertical: 2,
+  },
+  recapTotalLabel: {
+    fontSize: 13,
+    color: '#0F172A',
+    fontWeight: '800',
+  },
+  recapTotalValue: {
+    fontSize: 16,
+    color: BLEU,
+    fontWeight: '900',
+  },
+  recapNote: {
+    fontSize: 10.5,
+    color: '#94A3B8',
+    textAlign: 'right',
+    marginTop: 2,
+  },
   btnValider: {
     backgroundColor: BLEU,
     height: 50,
@@ -1157,5 +1620,19 @@ const styles = StyleSheet.create({
     color: 'white',
     fontWeight: '800',
     fontSize: 14,
+  },
+  alertSolde: {
+    flexDirection: 'row',
+    gap: 6,
+    backgroundColor: ROUGE_CLAIR,
+    padding: 10,
+    borderRadius: 10,
+    marginTop: 12,
+    alignItems: 'center',
+  },
+  alertText: {
+    fontSize: 11,
+    color: ROUGE,
+    fontWeight: '600',
   },
 });
